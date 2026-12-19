@@ -144,6 +144,7 @@ final class Pill {
 
         root.addView(pill, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+        pill.bringToFront();
 
         msm = (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
         try {
@@ -179,6 +180,18 @@ final class Pill {
         }
     }
 
+    private static void dumpTree(ViewGroup g, int depth, StringBuilder sb) {
+        if (depth > 4) return;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View c = g.getChildAt(i);
+            for (int k = 0; k < depth; k++) sb.append("  ");
+            sb.append(c.getClass().getName()).append(" id=").append(idName(c))
+                    .append(" vis=").append(c.getVisibility()).append(' ')
+                    .append(bounds(c)).append('\n');
+            if (c instanceof ViewGroup) dumpTree((ViewGroup) c, depth + 1, sb);
+        }
+    }
+
     /** Dump the bottom-area view tree so we can see where everything really is. */
     private void describe(String why) {
         try {
@@ -206,6 +219,13 @@ final class Pill {
                             .append(" alpha=").append(pill.getAlpha()).append('>');
                 }
                 sb.append('\n');
+            }
+            for (int i = 0; i < root.getChildCount(); i++) {
+                View c = root.getChildAt(i);
+                if ("bottom_affordance_container".equals(idName(c)) && c instanceof ViewGroup) {
+                    sb.append("bottom_affordance_container subtree:\n");
+                    dumpTree((ViewGroup) c, 1, sb);
+                }
             }
             XposedBridge.log(MediaPillModule.TAG + sb);
         } catch (Throwable t) {
@@ -308,22 +328,39 @@ final class Pill {
     }
 
     /** Center the pill in the gap between the start and end shortcut buttons. */
+    private View capsule;
+
+    /** The "N notifications" capsule at the bottom center (may be missing or hidden). */
+    private View findCapsule() {
+        if (capsule != null) return capsule;
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View c = root.getChildAt(i);
+            if ("keyguard_notification_capsule_view".equals(idName(c))) {
+                capsule = c;
+                capsule.addOnLayoutChangeListener(
+                        (v, l, t, r, b, ol, ot, or2, ob) -> reposition());
+                break;
+            }
+        }
+        return capsule;
+    }
+
+    /**
+     * Horizontally centered on the screen (between the flashlight and camera buttons),
+     * sitting just above the notification capsule, or near the bottom if there is none.
+     * The old start/end buttons are hidden 0x0 views on this ROM, so they are not used.
+     */
     private void reposition() {
         try {
             if (pill.getVisibility() != View.VISIBLE) return;
-            if (start.getWidth() == 0 || end.getWidth() == 0) return;
+            int rw = root.getWidth();
+            int rh = root.getHeight();
+            if (rw == 0 || rh == 0) return;
 
             int[] r = new int[2];
-            int[] s = new int[2];
-            int[] e = new int[2];
             root.getLocationInWindow(r);
-            start.getLocationInWindow(s);
-            end.getLocationInWindow(e);
 
-            int gapLeft = s[0] + start.getWidth();
-            int gapRight = e[0];
-            int avail = gapRight - gapLeft - dp(24);
-            int maxPill = Math.max(dp(140), Math.min(avail, dp(280)));
+            int maxPill = Math.min(dp(260), (int) (rw * 0.56f));
             int maxTitle = maxPill - dp(16 + 6 + 6 + 40);
             if (maxTitle != lastMaxTitle) {
                 lastMaxTitle = maxTitle;
@@ -334,10 +371,18 @@ final class Pill {
             int ph = pill.getHeight();
             if (pw == 0 || ph == 0) return;
 
-            int centerX = (gapLeft + gapRight) / 2;
-            int centerY = s[1] + start.getHeight() / 2;
+            View cap = findCapsule();
+            int bottomWin;
+            if (cap != null && cap.getVisibility() == View.VISIBLE && cap.getHeight() > 0) {
+                int[] c = new int[2];
+                cap.getLocationInWindow(c);
+                bottomWin = c[1] - dp(8);
+            } else {
+                bottomWin = r[1] + rh - dp(150);
+            }
+            float centerX = r[0] + rw / 2f;
             float tx = (centerX - pw / 2f) - r[0] - pill.getLeft();
-            float ty = (centerY - ph / 2f) - r[1] - pill.getTop();
+            float ty = (bottomWin - ph) - r[1] - pill.getTop();
             if (Math.abs(pill.getTranslationX() - tx) > 0.5f) pill.setTranslationX(tx);
             if (Math.abs(pill.getTranslationY() - ty) > 0.5f) pill.setTranslationY(ty);
             ready = true;
