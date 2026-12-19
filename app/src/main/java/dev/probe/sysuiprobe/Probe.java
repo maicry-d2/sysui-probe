@@ -28,7 +28,13 @@ public class Probe implements IXposedHookLoadPackage {
     private static final String TAG = "[SysUIProbe] ";
     private static final String TARGET = "com.android.systemui";
     private static final String SYSUI_APK = "/system_ext/priv-app/SystemUI/SystemUI.apk";
-    private static final String OUT_DIR = "/data/data/com.android.systemui/cache/";
+    private static final String[] FALLBACK_DIRS = {
+            "/data/local/tmp/",
+            "/sdcard/Download/",
+    };
+    private static final String[] KEY_CLASSES = {
+            "KeyguardMediaViewModel", "MediaCarouselSection"
+    };
 
     private static final String[] FIXED = {
             "com.android.systemui.keyguard.ui.viewmodel.KeyguardMediaViewModel",
@@ -106,8 +112,24 @@ public class Probe implements IXposedHookLoadPackage {
         for (String t : targets) dump(dump, cl, t);
         write("probe_dump.txt", dump.toString());
 
-        XposedBridge.log(TAG + "done, classes=" + filtered.size() + ", dumped=" + targets.size()
-                + ", files in " + OUT_DIR);
+        // Compact summary straight into the framework log (readable in Vector > Logs)
+        StringBuilder key = new StringBuilder();
+        for (String t : targets) {
+            String simple = t.substring(t.lastIndexOf('.') + 1);
+            for (String k : KEY_CLASSES) {
+                if (simple.equals(k)) dump(key, cl, t);
+            }
+        }
+        key.append("\n=== SHORTCUT/AFFORDANCE/BOTTOM CLASS NAMES\n");
+        for (String n : filtered) {
+            String l = n.toLowerCase(Locale.ROOT);
+            if (n.indexOf('$') < 0 && (l.contains("shortcut") || l.contains("affordance")
+                    || l.contains("bottomarea"))) {
+                key.append(n).append('\n');
+            }
+        }
+        logChunks(key.toString());
+        XposedBridge.log(TAG + "done, classes=" + filtered.size() + ", dumped=" + targets.size());
     }
 
     private static List<String> listClasses() {
@@ -163,16 +185,52 @@ public class Probe implements IXposedHookLoadPackage {
         }
     }
 
-    private static void write(String file, String content) {
-        try {
-            File dir = new File(OUT_DIR);
-            //noinspection ResultOfMethodCallIgnored
-            dir.mkdirs();
-            try (FileWriter w = new FileWriter(new File(dir, file), false)) {
-                w.write(content);
+    private static void logChunks(String text) {
+        final int max = 3000;
+        int n = 0;
+        for (int i = 0; i < text.length(); i += max) {
+            XposedBridge.log(TAG + "KEY[" + (n++) + "]\n"
+                    + text.substring(i, Math.min(text.length(), i + max)));
+        }
+    }
+
+    private static File findCacheDir() {
+        for (int i = 0; i < 20; i++) {
+            try {
+                Class<?> at = Class.forName("android.app.ActivityThread");
+                Object app = at.getMethod("currentApplication").invoke(null);
+                if (app instanceof android.content.Context) {
+                    File d = ((android.content.Context) app).getCacheDir();
+                    if (d != null) return d;
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable e) {
-            XposedBridge.log(TAG + "write " + file + " failed: " + e);
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                break;
+            }
+        }
+        return null;
+    }
+
+    private static void write(String file, String content) {
+        List<File> dirs = new ArrayList<>();
+        File cache = findCacheDir();
+        if (cache != null) dirs.add(cache);
+        for (String d : FALLBACK_DIRS) dirs.add(new File(d));
+        for (File dir : dirs) {
+            try {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                File out = new File(dir, file);
+                try (FileWriter w = new FileWriter(out, false)) {
+                    w.write(content);
+                }
+                XposedBridge.log(TAG + "wrote " + out.getAbsolutePath());
+            } catch (Throwable e) {
+                XposedBridge.log(TAG + "write failed " + dir + file + ": " + e);
+            }
         }
     }
 }
