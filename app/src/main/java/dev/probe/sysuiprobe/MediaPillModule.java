@@ -34,6 +34,7 @@ public class MediaPillModule implements IXposedHookLoadPackage {
     private static Object mgr;
     private static Method mgrSet;
     private static Method mgrUpdate;
+    private static Method mgrCancel;
     private static boolean origAllow = true;
     private static boolean selfSet = false;
 
@@ -77,6 +78,13 @@ public class MediaPillModule implements IXposedHookLoadPackage {
             mgrUpdate.setAccessible(true);
         } catch (Throwable t) {
             XposedBridge.log(TAG + "updateDesiredLocation(boolean,boolean) not found: " + t);
+        }
+
+        try {
+            mgrCancel = c.getDeclaredMethod("cancelAnimationAndApplyDesiredState");
+            mgrCancel.setAccessible(true);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "cancelAnimationAndApplyDesiredState not found: " + t);
         }
 
         XC_MethodHook capture = new XC_MethodHook() {
@@ -137,6 +145,8 @@ public class MediaPillModule implements IXposedHookLoadPackage {
                 selfSet = false;
             }
             if (mgrUpdate != null) mgrUpdate.invoke(m, Boolean.TRUE, Boolean.TRUE);
+            // Skip the move/fade animation so the card appears/disappears right away.
+            if (mgrCancel != null) mgrCancel.invoke(m);
             XposedBridge.log(TAG + "applyMode: allowOnLockscreen=" + want
                     + " (pillShown=" + pillShown + " expanded=" + expanded + ")"
                     + " mgr[desired=" + fieldStr(m, "desiredLocation")
