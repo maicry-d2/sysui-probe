@@ -18,6 +18,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -26,15 +27,18 @@ import java.util.List;
 
 import de.robv.android.xposed.XposedBridge;
 
-/** The pill itself: a small view added to the keyguard bottom area. Main thread only. */
+/**
+ * The pill: a small view added to the keyguard bottom area, in the row of the flashlight and
+ * camera shortcuts. The "N notifications" capsule is nudged up above it. When the capsule
+ * disappears (the user tapped it and the notification list opened), the pill hides and the
+ * stock media card comes back at the top. Main thread only.
+ */
 final class Pill {
 
     private static Pill current;
 
     private final Context ctx;
     private final ViewGroup root;
-    private final View start;
-    private final View end;
     private final LinearLayout pill;
     private final TextView title;
     private final ImageView playBtn;
@@ -46,6 +50,15 @@ final class Pill {
     private boolean ready = false;
     private boolean loggedReady = false;
     private String lastPickLog = "";
+
+    // notification capsule tracking
+    private View capsule;
+    private boolean seenCapsule = false;
+    private boolean lastCapsuleVisible = false;
+    /** True while the notification list is open (capsule was seen, now gone). */
+    private boolean autoExpanded = false;
+    private float capsuleBaseTy = 0f;
+    private boolean capsuleShifted = false;
 
     private final MediaController.Callback controllerCb = new MediaController.Callback() {
         @Override
@@ -75,23 +88,31 @@ final class Pill {
     private final BroadcastReceiver screenOff = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (MediaPillModule.expanded) {
-                MediaPillModule.expanded = false;
-                MediaPillModule.applyMode();
-                applyExpandedLook();
-            }
+            seenCapsule = false;
+            lastCapsuleVisible = false;
+            autoExpanded = false;
+            MediaPillModule.expanded = false;
+            updateUi();
+            MediaPillModule.applyMode();
         }
+    };
+
+    private final ViewTreeObserver.OnPreDrawListener preDraw = () -> {
+        try {
+            checkCapsule();
+        } catch (Throwable t) {
+            XposedBridge.log(MediaPillModule.TAG + "preDraw error: " + t);
+        }
+        return true;
     };
 
     static void install(ViewGroup root, View start, View end) {
         if (current != null) current.destroy();
-        current = new Pill(root, start, end);
+        current = new Pill(root);
     }
 
-    private Pill(ViewGroup root, View start, View end) {
+    private Pill(ViewGroup root) {
         this.root = root;
-        this.start = start;
-        this.end = end;
         this.ctx = root.getContext();
 
         pill = new LinearLayout(ctx);
@@ -120,10 +141,11 @@ final class Pill {
         plp.leftMargin = dp(6);
         pill.addView(playBtn, plp);
 
+        // Tapping the pill itself still toggles the stock card manually.
         pill.setOnClickListener(v -> {
             MediaPillModule.expanded = !MediaPillModule.expanded;
-            MediaPillModule.applyMode();
             applyExpandedLook();
+            MediaPillModule.applyMode();
         });
         playBtn.setOnClickListener(v -> {
             MediaController c = controller;
@@ -138,13 +160,13 @@ final class Pill {
 
         View.OnLayoutChangeListener ll = (v, l, t, r, b, ol, ot, or2, ob) -> reposition();
         root.addOnLayoutChangeListener(ll);
-        start.addOnLayoutChangeListener(ll);
-        end.addOnLayoutChangeListener(ll);
         pill.addOnLayoutChangeListener(ll);
 
         root.addView(pill, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
         pill.bringToFront();
+
+        root.getViewTreeObserver().addOnPreDrawListener(preDraw);
 
         msm = (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
         try {
@@ -166,73 +188,6 @@ final class Pill {
         main.postDelayed(() -> describe("3s after install"), 3000);
     }
 
-    private static String bounds(View v) {
-        int[] p = new int[2];
-        v.getLocationInWindow(p);
-        return "[" + p[0] + "," + p[1] + " " + v.getWidth() + "x" + v.getHeight() + "]";
-    }
-
-    private static String idName(View v) {
-        try {
-            return v.getId() == View.NO_ID ? "-" : v.getResources().getResourceEntryName(v.getId());
-        } catch (Throwable t) {
-            return "?";
-        }
-    }
-
-    private static void dumpTree(ViewGroup g, int depth, StringBuilder sb) {
-        if (depth > 4) return;
-        for (int i = 0; i < g.getChildCount(); i++) {
-            View c = g.getChildAt(i);
-            for (int k = 0; k < depth; k++) sb.append("  ");
-            sb.append(c.getClass().getName()).append(" id=").append(idName(c))
-                    .append(" vis=").append(c.getVisibility()).append(' ')
-                    .append(bounds(c)).append('\n');
-            if (c instanceof ViewGroup) dumpTree((ViewGroup) c, depth + 1, sb);
-        }
-    }
-
-    /** Dump the bottom-area view tree so we can see where everything really is. */
-    private void describe(String why) {
-        try {
-            StringBuilder sb = new StringBuilder(why).append('\n');
-            sb.append("root chain:");
-            for (Class<?> k = root.getClass(); k != null; k = k.getSuperclass()) {
-                sb.append(' ').append(k.getName());
-            }
-            sb.append('\n');
-            ViewGroup.LayoutParams rlp = root.getLayoutParams();
-            sb.append("root lp=").append(rlp == null ? "null" : rlp.getClass().getName())
-                    .append(" bounds=").append(bounds(root))
-                    .append(" parent=").append(root.getParent() == null ? "null"
-                            : root.getParent().getClass().getName()).append('\n');
-            sb.append("start=").append(bounds(start)).append(" end=").append(bounds(end)).append('\n');
-            for (int i = 0; i < root.getChildCount(); i++) {
-                View c = root.getChildAt(i);
-                sb.append(" child[").append(i).append("] ").append(c.getClass().getName())
-                        .append(" id=").append(idName(c))
-                        .append(" vis=").append(c.getVisibility())
-                        .append(" ").append(bounds(c));
-                if (c == pill) {
-                    sb.append(" <PILL tx=").append(pill.getTranslationX())
-                            .append(" ty=").append(pill.getTranslationY())
-                            .append(" alpha=").append(pill.getAlpha()).append('>');
-                }
-                sb.append('\n');
-            }
-            for (int i = 0; i < root.getChildCount(); i++) {
-                View c = root.getChildAt(i);
-                if ("bottom_affordance_container".equals(idName(c)) && c instanceof ViewGroup) {
-                    sb.append("bottom_affordance_container subtree:\n");
-                    dumpTree((ViewGroup) c, 1, sb);
-                }
-            }
-            XposedBridge.log(MediaPillModule.TAG + sb);
-        } catch (Throwable t) {
-            XposedBridge.log(MediaPillModule.TAG + "describe failed: " + t);
-        }
-    }
-
     private void destroy() {
         try {
             if (controller != null) controller.unregisterCallback(controllerCb);
@@ -241,12 +196,21 @@ final class Pill {
         } catch (Throwable ignored) {
         }
         try {
+            if (root.getViewTreeObserver().isAlive()) {
+                root.getViewTreeObserver().removeOnPreDrawListener(preDraw);
+            }
+        } catch (Throwable ignored) {
+        }
+        restoreCapsule();
+        try {
             root.removeView(pill);
         } catch (Throwable ignored) {
         }
         MediaPillModule.pillShown = false;
         MediaPillModule.applyMode();
     }
+
+    // ---- media sessions ----------------------------------------------------------------
 
     private MediaController pick() {
         try {
@@ -294,8 +258,7 @@ final class Pill {
 
     private void updateUi() {
         MediaController c = controller;
-        boolean show = c != null;
-        if (show) {
+        if (c != null) {
             MediaMetadata md = c.getMetadata();
             CharSequence t = md != null ? md.getText(MediaMetadata.METADATA_KEY_TITLE) : null;
             CharSequence a = md != null ? md.getText(MediaMetadata.METADATA_KEY_ARTIST) : null;
@@ -307,16 +270,21 @@ final class Pill {
             playBtn.setImageResource(playing
                     ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play);
         }
+        boolean show = c != null && !autoExpanded;
         pill.setVisibility(show ? View.VISIBLE : View.GONE);
-        if (!show) ready = false;
+        if (!show) {
+            ready = false;
+            restoreCapsule();
+        }
         applyExpandedLook();
         reposition();
         publish();
     }
 
-    /** pillShown = media active AND pill actually laid out and positioned. */
+    /** pillShown = pill actually visible, laid out and positioned. */
     private void publish() {
-        boolean now = controller != null && ready && pill.getWidth() > 0;
+        boolean now = controller != null && !autoExpanded && ready
+                && pill.getVisibility() == View.VISIBLE && pill.getWidth() > 0;
         if (now != MediaPillModule.pillShown) {
             MediaPillModule.pillShown = now;
             MediaPillModule.applyMode();
@@ -327,29 +295,89 @@ final class Pill {
         pill.setAlpha(MediaPillModule.expanded ? 0.7f : 1f);
     }
 
-    /** Center the pill in the gap between the start and end shortcut buttons. */
-    private View capsule;
+    // ---- notification capsule ----------------------------------------------------------
 
-    /** The "N notifications" capsule at the bottom center (may be missing or hidden). */
     private View findCapsule() {
         if (capsule != null) return capsule;
         for (int i = 0; i < root.getChildCount(); i++) {
             View c = root.getChildAt(i);
             if ("keyguard_notification_capsule_view".equals(idName(c))) {
                 capsule = c;
-                capsule.addOnLayoutChangeListener(
-                        (v, l, t, r, b, ol, ot, or2, ob) -> reposition());
                 break;
             }
         }
         return capsule;
     }
 
-    /**
-     * Horizontally centered on the screen (between the flashlight and camera buttons),
-     * sitting just above the notification capsule, or near the bottom if there is none.
-     * The old start/end buttons are hidden 0x0 views on this ROM, so they are not used.
-     */
+    private static boolean capsuleVisible(View cap) {
+        return cap != null && cap.getVisibility() == View.VISIBLE && cap.getHeight() > 0;
+    }
+
+    /** Runs every frame: detects the notification list opening/closing. */
+    private void checkCapsule() {
+        View cap = findCapsule();
+        boolean vis = capsuleVisible(cap);
+        if (vis) seenCapsule = true;
+        if (vis != lastCapsuleVisible) {
+            lastCapsuleVisible = vis;
+            XposedBridge.log(MediaPillModule.TAG + "capsule visible=" + vis
+                    + (cap == null ? " (not found)" : " alpha=" + cap.getAlpha()));
+        }
+        boolean auto = seenCapsule && !vis;
+        if (auto != autoExpanded) {
+            autoExpanded = auto;
+            XposedBridge.log(MediaPillModule.TAG + "notification list "
+                    + (auto ? "opened" : "closed") + " -> stock media card "
+                    + (auto ? "returns" : "hidden again"));
+            updateUi();
+        } else if (pill.getVisibility() == View.VISIBLE && ready) {
+            shiftCapsule();
+        }
+    }
+
+    private void shiftCapsule() {
+        View cap = findCapsule();
+        if (!capsuleVisible(cap) || pill.getHeight() == 0) return;
+        int[] r = new int[2];
+        root.getLocationInWindow(r);
+        if (!capsuleShifted) capsuleBaseTy = cap.getTranslationY();
+        int pillTopWin = (int) (r[1] + pill.getTop() + pill.getTranslationY());
+        float desired = (pillTopWin - dp(6)) - (r[1] + cap.getBottom());
+        if (desired > capsuleBaseTy) desired = capsuleBaseTy;
+        if (Math.abs(cap.getTranslationY() - desired) > 0.5f) cap.setTranslationY(desired);
+        capsuleShifted = true;
+    }
+
+    private void restoreCapsule() {
+        try {
+            if (capsuleShifted && capsule != null) capsule.setTranslationY(capsuleBaseTy);
+        } catch (Throwable ignored) {
+        }
+        capsuleShifted = false;
+    }
+
+    // ---- positioning -------------------------------------------------------------------
+
+    /** Window Y of the center of the flashlight/camera row (from the real shortcut buttons). */
+    private float shortcutRowCenterY(int rootTop, int rootHeight) {
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View c = root.getChildAt(i);
+            if ("bottom_affordance_container".equals(idName(c)) && c instanceof ViewGroup) {
+                ViewGroup g = (ViewGroup) c;
+                for (int k = 0; k < g.getChildCount(); k++) {
+                    View b = g.getChildAt(k);
+                    if (b.getVisibility() == View.VISIBLE && b.getHeight() > 0) {
+                        int[] p = new int[2];
+                        b.getLocationInWindow(p);
+                        return p[1] + b.getHeight() / 2f - dp(8);
+                    }
+                }
+            }
+        }
+        return rootTop + rootHeight - dp(48);
+    }
+
+    /** Center the pill horizontally, in the row of the flashlight and camera buttons. */
     private void reposition() {
         try {
             if (pill.getVisibility() != View.VISIBLE) return;
@@ -371,21 +399,14 @@ final class Pill {
             int ph = pill.getHeight();
             if (pw == 0 || ph == 0) return;
 
-            View cap = findCapsule();
-            int bottomWin;
-            if (cap != null && cap.getVisibility() == View.VISIBLE && cap.getHeight() > 0) {
-                int[] c = new int[2];
-                cap.getLocationInWindow(c);
-                bottomWin = c[1] - dp(8);
-            } else {
-                bottomWin = r[1] + rh - dp(150);
-            }
             float centerX = r[0] + rw / 2f;
+            float centerY = shortcutRowCenterY(r[1], rh);
             float tx = (centerX - pw / 2f) - r[0] - pill.getLeft();
-            float ty = (bottomWin - ph) - r[1] - pill.getTop();
+            float ty = (centerY - ph / 2f) - r[1] - pill.getTop();
             if (Math.abs(pill.getTranslationX() - tx) > 0.5f) pill.setTranslationX(tx);
             if (Math.abs(pill.getTranslationY() - ty) > 0.5f) pill.setTranslationY(ty);
             ready = true;
+            shiftCapsule();
             if (!loggedReady) {
                 loggedReady = true;
                 describe("first successful reposition");
@@ -393,6 +414,44 @@ final class Pill {
             publish();
         } catch (Throwable t) {
             XposedBridge.log(MediaPillModule.TAG + "reposition failed: " + t);
+        }
+    }
+
+    // ---- diagnostics -------------------------------------------------------------------
+
+    private static String bounds(View v) {
+        int[] p = new int[2];
+        v.getLocationInWindow(p);
+        return "[" + p[0] + "," + p[1] + " " + v.getWidth() + "x" + v.getHeight() + "]";
+    }
+
+    private static String idName(View v) {
+        try {
+            return v.getId() == View.NO_ID ? "-" : v.getResources().getResourceEntryName(v.getId());
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private void describe(String why) {
+        try {
+            StringBuilder sb = new StringBuilder(why).append('\n');
+            sb.append("root bounds=").append(bounds(root)).append('\n');
+            for (int i = 0; i < root.getChildCount(); i++) {
+                View c = root.getChildAt(i);
+                sb.append(" child[").append(i).append("] ").append(c.getClass().getSimpleName())
+                        .append(" id=").append(idName(c))
+                        .append(" vis=").append(c.getVisibility())
+                        .append(" ").append(bounds(c));
+                if (c == pill) {
+                    sb.append(" <PILL tx=").append(pill.getTranslationX())
+                            .append(" ty=").append(pill.getTranslationY()).append('>');
+                }
+                sb.append('\n');
+            }
+            XposedBridge.log(MediaPillModule.TAG + sb);
+        } catch (Throwable t) {
+            XposedBridge.log(MediaPillModule.TAG + "describe failed: " + t);
         }
     }
 
