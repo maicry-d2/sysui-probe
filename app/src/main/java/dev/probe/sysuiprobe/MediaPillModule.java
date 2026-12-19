@@ -138,9 +138,22 @@ public class MediaPillModule implements IXposedHookLoadPackage {
             }
             if (mgrUpdate != null) mgrUpdate.invoke(m, Boolean.TRUE, Boolean.TRUE);
             XposedBridge.log(TAG + "applyMode: allowOnLockscreen=" + want
-                    + " (pillShown=" + pillShown + " expanded=" + expanded + ")");
+                    + " (pillShown=" + pillShown + " expanded=" + expanded + ")"
+                    + " mgr[desired=" + fieldStr(m, "desiredLocation")
+                    + " attached=" + fieldStr(m, "currentAttachmentLocation")
+                    + " allow=" + fieldStr(m, "allowMediaPlayerOnLockScreen") + "]");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "applyMode failed: " + t);
+        }
+    }
+
+    private static String fieldStr(Object o, String name) {
+        try {
+            java.lang.reflect.Field f = o.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            return String.valueOf(f.get(o));
+        } catch (Throwable t) {
+            return "?";
         }
     }
 

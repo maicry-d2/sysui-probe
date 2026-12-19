@@ -327,10 +327,17 @@ final class Pill {
         boolean auto = seenCapsule && !vis;
         if (auto != autoExpanded) {
             autoExpanded = auto;
+            PlaybackState ps = controller == null ? null : controller.getPlaybackState();
             XposedBridge.log(MediaPillModule.TAG + "notification list "
                     + (auto ? "opened" : "closed") + " -> stock media card "
-                    + (auto ? "returns" : "hidden again"));
+                    + (auto ? "returns" : "hidden again")
+                    + " (controller=" + (controller == null ? "none"
+                    : controller.getPackageName()) + " state="
+                    + (ps == null ? "nostate" : String.valueOf(ps.getState())) + ")");
             updateUi();
+            // The system may still be switching lockscreen modes: re-apply a little later too.
+            main.postDelayed(MediaPillModule::applyMode, 300);
+            main.postDelayed(MediaPillModule::applyMode, 900);
         } else if (pill.getVisibility() == View.VISIBLE && ready) {
             shiftCapsule();
         }
