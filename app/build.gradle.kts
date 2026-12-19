@@ -10,8 +10,8 @@ android {
         applicationId = "dev.probe.sysuiprobe"
         minSdk = 29
         targetSdk = 34
-        versionCode = 5
-        versionName = "5.0"
+        versionCode = 6
+        versionName = "6.0"
     }
 
     compileOptions {

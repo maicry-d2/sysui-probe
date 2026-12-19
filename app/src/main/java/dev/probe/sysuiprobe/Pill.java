@@ -19,6 +19,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -335,14 +336,58 @@ final class Pill {
         }
     }
 
+    // Layout-margin based shift (keeps the system's touch regions consistent with what is drawn).
+    private int capBase = Integer.MIN_VALUE;
+    private int capApplied = Integer.MIN_VALUE;
+    private boolean capBottomMode = true;
+    private boolean loggedCapLp = false;
+
     private void shiftCapsule() {
         View cap = findCapsule();
         if (!capsuleVisible(cap) || pill.getHeight() == 0) return;
         int[] r = new int[2];
         root.getLocationInWindow(r);
-        if (!capsuleShifted) capsuleBaseTy = cap.getTranslationY();
         int pillTopWin = (int) (r[1] + pill.getTop() + pill.getTranslationY());
-        float desired = (pillTopWin - dp(6)) - (r[1] + cap.getBottom());
+        int targetBottom = pillTopWin - dp(6);
+
+        ViewGroup.LayoutParams p = cap.getLayoutParams();
+        if (p instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) p;
+            int g = lp.gravity;
+            int vg = (g == -1) ? Gravity.TOP : (g & Gravity.VERTICAL_GRAVITY_MASK);
+            boolean bottom = vg == Gravity.BOTTOM;
+            boolean top = vg == 0 || vg == Gravity.TOP;
+            if (!loggedCapLp) {
+                loggedCapLp = true;
+                XposedBridge.log(MediaPillModule.TAG + "capsule lp: gravity=" + g
+                        + " topMargin=" + lp.topMargin + " bottomMargin=" + lp.bottomMargin
+                        + " bounds=" + bounds(cap));
+            }
+            if (bottom || top) {
+                capBottomMode = bottom;
+                int cur = bottom ? lp.bottomMargin : lp.topMargin;
+                if (capApplied == Integer.MIN_VALUE || cur != capApplied) {
+                    capBase = cur; // first time, or the system moved it: new base value
+                }
+                float capBottomNoShift = bottom
+                        ? (r[1] + root.getHeight() - capBase)
+                        : (r[1] + capBase + cap.getHeight());
+                int need = (int) Math.max(0, capBottomNoShift - targetBottom);
+                int want = bottom ? capBase + need : capBase - need;
+                if (cur != want) {
+                    if (bottom) lp.bottomMargin = want;
+                    else lp.topMargin = want;
+                    cap.setLayoutParams(lp);
+                }
+                capApplied = want;
+                capsuleShifted = true;
+                return;
+            }
+        }
+
+        // Fallback: plain translation (touch regions may not follow).
+        if (!capsuleShifted) capsuleBaseTy = cap.getTranslationY();
+        float desired = targetBottom - (r[1] + cap.getBottom());
         if (desired > capsuleBaseTy) desired = capsuleBaseTy;
         if (Math.abs(cap.getTranslationY() - desired) > 0.5f) cap.setTranslationY(desired);
         capsuleShifted = true;
@@ -350,10 +395,22 @@ final class Pill {
 
     private void restoreCapsule() {
         try {
-            if (capsuleShifted && capsule != null) capsule.setTranslationY(capsuleBaseTy);
+            if (capsule != null && capsuleShifted) {
+                ViewGroup.LayoutParams p = capsule.getLayoutParams();
+                if (capApplied != Integer.MIN_VALUE && p instanceof FrameLayout.LayoutParams) {
+                    FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) p;
+                    if (capBottomMode) lp.bottomMargin = capBase;
+                    else lp.topMargin = capBase;
+                    capsule.setLayoutParams(lp);
+                } else {
+                    capsule.setTranslationY(capsuleBaseTy);
+                }
+            }
         } catch (Throwable ignored) {
         }
         capsuleShifted = false;
+        capApplied = Integer.MIN_VALUE;
+        capBase = Integer.MIN_VALUE;
     }
 
     // ---- positioning -------------------------------------------------------------------
