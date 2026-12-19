@@ -1,0 +1,282 @@
+package dev.probe.sysuiprobe;
+
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import java.util.List;
+
+import de.robv.android.xposed.XposedBridge;
+
+/** The pill itself: a small view added to the keyguard bottom area. Main thread only. */
+final class Pill {
+
+    private static Pill current;
+
+    private final Context ctx;
+    private final ViewGroup root;
+    private final View start;
+    private final View end;
+    private final LinearLayout pill;
+    private final TextView title;
+    private final ImageView playBtn;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final MediaSessionManager msm;
+
+    private MediaController controller;
+    private int lastMaxTitle = -1;
+
+    private final MediaController.Callback controllerCb = new MediaController.Callback() {
+        @Override
+        public void onPlaybackStateChanged(PlaybackState state) {
+            refresh();
+        }
+
+        @Override
+        public void onMetadataChanged(MediaMetadata metadata) {
+            updateUi();
+        }
+
+        @Override
+        public void onSessionDestroyed() {
+            refresh();
+        }
+    };
+
+    private final MediaSessionManager.OnActiveSessionsChangedListener sessionsCb =
+            new MediaSessionManager.OnActiveSessionsChangedListener() {
+                @Override
+                public void onActiveSessionsChanged(List<MediaController> controllers) {
+                    refresh();
+                }
+            };
+
+    private final BroadcastReceiver screenOff = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (MediaPillModule.expanded) {
+                MediaPillModule.expanded = false;
+                MediaPillModule.bumpCompose();
+                applyExpandedLook();
+            }
+        }
+    };
+
+    static void install(ViewGroup root, View start, View end) {
+        if (current != null) current.destroy();
+        current = new Pill(root, start, end);
+    }
+
+    private Pill(ViewGroup root, View start, View end) {
+        this.root = root;
+        this.start = start;
+        this.end = end;
+        this.ctx = root.getContext();
+
+        pill = new LinearLayout(ctx);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(16), 0, dp(6), 0);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0x80000000);
+        bg.setCornerRadius(dp(24));
+        pill.setBackground(bg);
+        pill.setElevation(dp(2));
+        pill.setVisibility(View.GONE);
+
+        title = new TextView(ctx);
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        pill.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        playBtn = new ImageView(ctx);
+        playBtn.setColorFilter(Color.WHITE);
+        playBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        plp.leftMargin = dp(6);
+        pill.addView(playBtn, plp);
+
+        pill.setOnClickListener(v -> {
+            MediaPillModule.expanded = !MediaPillModule.expanded;
+            MediaPillModule.bumpCompose();
+            applyExpandedLook();
+        });
+        playBtn.setOnClickListener(v -> {
+            MediaController c = controller;
+            if (c == null) return;
+            PlaybackState s = c.getPlaybackState();
+            if (s != null && s.getState() == PlaybackState.STATE_PLAYING) {
+                c.getTransportControls().pause();
+            } else {
+                c.getTransportControls().play();
+            }
+        });
+
+        View.OnLayoutChangeListener ll = (v, l, t, r, b, ol, ot, or2, ob) -> reposition();
+        root.addOnLayoutChangeListener(ll);
+        start.addOnLayoutChangeListener(ll);
+        end.addOnLayoutChangeListener(ll);
+        pill.addOnLayoutChangeListener(ll);
+
+        root.addView(pill, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
+
+        msm = (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+        try {
+            if (msm != null) {
+                msm.addOnActiveSessionsChangedListener(sessionsCb, (ComponentName) null, main);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(MediaPillModule.TAG + "session listener failed: " + t);
+        }
+        try {
+            ctx.registerReceiver(screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF),
+                    Context.RECEIVER_NOT_EXPORTED);
+        } catch (Throwable t) {
+            XposedBridge.log(MediaPillModule.TAG + "screen-off receiver failed: " + t);
+        }
+
+        XposedBridge.log(MediaPillModule.TAG + "pill installed");
+        refresh();
+    }
+
+    private void destroy() {
+        try {
+            if (controller != null) controller.unregisterCallback(controllerCb);
+            if (msm != null) msm.removeOnActiveSessionsChangedListener(sessionsCb);
+            ctx.unregisterReceiver(screenOff);
+        } catch (Throwable ignored) {
+        }
+        try {
+            root.removeView(pill);
+        } catch (Throwable ignored) {
+        }
+        MediaPillModule.pillShown = false;
+        MediaPillModule.bumpCompose();
+    }
+
+    private MediaController pick() {
+        try {
+            if (msm == null) return null;
+            List<MediaController> list = msm.getActiveSessions((ComponentName) null);
+            MediaController paused = null;
+            for (MediaController c : list) {
+                PlaybackState s = c.getPlaybackState();
+                if (s == null) continue;
+                int st = s.getState();
+                if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+                    return c;
+                }
+                if (paused == null && st == PlaybackState.STATE_PAUSED) paused = c;
+            }
+            return paused;
+        } catch (Throwable t) {
+            XposedBridge.log(MediaPillModule.TAG + "getActiveSessions failed: " + t);
+            return null;
+        }
+    }
+
+    private void refresh() {
+        MediaController c = pick();
+        boolean same = (c == null && controller == null)
+                || (c != null && controller != null
+                && c.getSessionToken().equals(controller.getSessionToken()));
+        if (!same) {
+            if (controller != null) controller.unregisterCallback(controllerCb);
+            controller = c;
+            if (c != null) c.registerCallback(controllerCb, main);
+        }
+        updateUi();
+    }
+
+    private void updateUi() {
+        MediaController c = controller;
+        boolean show = c != null;
+        if (show) {
+            MediaMetadata md = c.getMetadata();
+            CharSequence t = md != null ? md.getText(MediaMetadata.METADATA_KEY_TITLE) : null;
+            CharSequence a = md != null ? md.getText(MediaMetadata.METADATA_KEY_ARTIST) : null;
+            String label = (t != null && t.length() > 0) ? t.toString() : "Media";
+            if (a != null && a.length() > 0) label += " \u00B7 " + a;
+            title.setText(label);
+            PlaybackState s = c.getPlaybackState();
+            boolean playing = s != null && s.getState() == PlaybackState.STATE_PLAYING;
+            playBtn.setImageResource(playing
+                    ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play);
+        }
+        pill.setVisibility(show ? View.VISIBLE : View.GONE);
+        boolean prev = MediaPillModule.pillShown;
+        MediaPillModule.pillShown = show;
+        if (prev != show) MediaPillModule.bumpCompose();
+        applyExpandedLook();
+        reposition();
+    }
+
+    private void applyExpandedLook() {
+        pill.setAlpha(MediaPillModule.expanded ? 0.7f : 1f);
+    }
+
+    /** Center the pill in the gap between the start and end shortcut buttons. */
+    private void reposition() {
+        try {
+            if (pill.getVisibility() != View.VISIBLE) return;
+            if (start.getWidth() == 0 || end.getWidth() == 0) return;
+
+            int[] r = new int[2];
+            int[] s = new int[2];
+            int[] e = new int[2];
+            root.getLocationInWindow(r);
+            start.getLocationInWindow(s);
+            end.getLocationInWindow(e);
+
+            int gapLeft = s[0] + start.getWidth();
+            int gapRight = e[0];
+            int avail = gapRight - gapLeft - dp(24);
+            int maxPill = Math.max(dp(140), Math.min(avail, dp(280)));
+            int maxTitle = maxPill - dp(16 + 6 + 6 + 40);
+            if (maxTitle != lastMaxTitle) {
+                lastMaxTitle = maxTitle;
+                title.setMaxWidth(Math.max(dp(40), maxTitle));
+            }
+
+            int pw = pill.getWidth();
+            int ph = pill.getHeight();
+            if (pw == 0 || ph == 0) return;
+
+            int centerX = (gapLeft + gapRight) / 2;
+            int centerY = s[1] + start.getHeight() / 2;
+            float tx = (centerX - pw / 2f) - r[0] - pill.getLeft();
+            float ty = (centerY - ph / 2f) - r[1] - pill.getTop();
+            if (Math.abs(pill.getTranslationX() - tx) > 0.5f) pill.setTranslationX(tx);
+            if (Math.abs(pill.getTranslationY() - ty) > 0.5f) pill.setTranslationY(ty);
+        } catch (Throwable t) {
+            XposedBridge.log(MediaPillModule.TAG + "reposition failed: " + t);
+        }
+    }
+
+    private int dp(float v) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
+                ctx.getResources().getDisplayMetrics());
+    }
+}
