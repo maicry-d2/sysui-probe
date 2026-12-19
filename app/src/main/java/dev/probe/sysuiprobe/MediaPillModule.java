@@ -58,15 +58,18 @@ public class MediaPillModule implements IXposedHookLoadPackage {
         }
     }
 
-    private static boolean killed() {
+    private static String prop(String name) {
         try {
             Class<?> sp = Class.forName("android.os.SystemProperties");
-            Object v = sp.getMethod("get", String.class, String.class)
-                    .invoke(null, "debug.mediapill.off", "0");
-            return "1".equals(v);
+            return String.valueOf(sp.getMethod("get", String.class, String.class)
+                    .invoke(null, name, "0"));
         } catch (Throwable t) {
-            return false;
+            return "0";
         }
+    }
+
+    private static boolean killed() {
+        return "1".equals(prop("debug.mediapill.off"));
     }
 
     private static void hookHierarchy(ClassLoader cl) throws Exception {
@@ -146,7 +149,9 @@ public class MediaPillModule implements IXposedHookLoadPackage {
             }
             if (mgrUpdate != null) mgrUpdate.invoke(m, Boolean.TRUE, Boolean.TRUE);
             // Skip the move/fade animation so the card appears/disappears right away.
-            if (mgrCancel != null) mgrCancel.invoke(m);
+            if (mgrCancel != null && !"1".equals(prop("debug.mediapill.nocancel"))) {
+                mgrCancel.invoke(m);
+            }
             XposedBridge.log(TAG + "applyMode: allowOnLockscreen=" + want
                     + " (pillShown=" + pillShown + " expanded=" + expanded + ")"
                     + " mgr[desired=" + fieldStr(m, "desiredLocation")

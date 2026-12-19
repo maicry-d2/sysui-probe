@@ -221,23 +221,30 @@ final class Pill {
             for (MediaController mc : list) {
                 PlaybackState ps = mc.getPlaybackState();
                 lg.append(' ').append(mc.getPackageName()).append(':')
-                        .append(ps == null ? "nostate" : String.valueOf(ps.getState()));
+                        .append(ps == null ? "nostate" : String.valueOf(ps.getState()))
+                        .append(mc.getMetadata() == null ? "/nometa" : "/meta");
             }
             if (!lg.toString().equals(lastPickLog)) {
                 lastPickLog = lg.toString();
                 XposedBridge.log(MediaPillModule.TAG + lastPickLog);
             }
             MediaController paused = null;
+            MediaController noState = null;
             for (MediaController c : list) {
                 PlaybackState s = c.getPlaybackState();
-                if (s == null) continue;
+                if (s == null) {
+                    // Some apps (e.g. a browser tab) report no state; still show them if they
+                    // have metadata, otherwise the stock card would never be replaced.
+                    if (noState == null && c.getMetadata() != null) noState = c;
+                    continue;
+                }
                 int st = s.getState();
                 if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
                     return c;
                 }
                 if (paused == null && st == PlaybackState.STATE_PAUSED) paused = c;
             }
-            return paused;
+            return paused != null ? paused : noState;
         } catch (Throwable t) {
             XposedBridge.log(MediaPillModule.TAG + "getActiveSessions failed: " + t);
             return null;
