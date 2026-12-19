@@ -43,6 +43,9 @@ final class Pill {
 
     private MediaController controller;
     private int lastMaxTitle = -1;
+    private boolean ready = false;
+    private boolean loggedReady = false;
+    private String lastPickLog = "";
 
     private final MediaController.Callback controllerCb = new MediaController.Callback() {
         @Override
@@ -74,7 +77,7 @@ final class Pill {
         public void onReceive(Context context, Intent intent) {
             if (MediaPillModule.expanded) {
                 MediaPillModule.expanded = false;
-                MediaPillModule.bumpCompose();
+                MediaPillModule.applyMode();
                 applyExpandedLook();
             }
         }
@@ -119,7 +122,7 @@ final class Pill {
 
         pill.setOnClickListener(v -> {
             MediaPillModule.expanded = !MediaPillModule.expanded;
-            MediaPillModule.bumpCompose();
+            MediaPillModule.applyMode();
             applyExpandedLook();
         });
         playBtn.setOnClickListener(v -> {
@@ -159,6 +162,55 @@ final class Pill {
 
         XposedBridge.log(MediaPillModule.TAG + "pill installed");
         refresh();
+        main.postDelayed(() -> describe("3s after install"), 3000);
+    }
+
+    private static String bounds(View v) {
+        int[] p = new int[2];
+        v.getLocationInWindow(p);
+        return "[" + p[0] + "," + p[1] + " " + v.getWidth() + "x" + v.getHeight() + "]";
+    }
+
+    private static String idName(View v) {
+        try {
+            return v.getId() == View.NO_ID ? "-" : v.getResources().getResourceEntryName(v.getId());
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /** Dump the bottom-area view tree so we can see where everything really is. */
+    private void describe(String why) {
+        try {
+            StringBuilder sb = new StringBuilder(why).append('\n');
+            sb.append("root chain:");
+            for (Class<?> k = root.getClass(); k != null; k = k.getSuperclass()) {
+                sb.append(' ').append(k.getName());
+            }
+            sb.append('\n');
+            ViewGroup.LayoutParams rlp = root.getLayoutParams();
+            sb.append("root lp=").append(rlp == null ? "null" : rlp.getClass().getName())
+                    .append(" bounds=").append(bounds(root))
+                    .append(" parent=").append(root.getParent() == null ? "null"
+                            : root.getParent().getClass().getName()).append('\n');
+            sb.append("start=").append(bounds(start)).append(" end=").append(bounds(end)).append('\n');
+            for (int i = 0; i < root.getChildCount(); i++) {
+                View c = root.getChildAt(i);
+                sb.append(" child[").append(i).append("] ").append(c.getClass().getName())
+                        .append(" id=").append(idName(c))
+                        .append(" vis=").append(c.getVisibility())
+                        .append(" ").append(bounds(c));
+                if (c == pill) {
+                    sb.append(" <PILL tx=").append(pill.getTranslationX())
+                            .append(" ty=").append(pill.getTranslationY())
+                            .append(" alpha=").append(pill.getAlpha()).append('>');
+                }
+                sb.append('\n');
+            }
+            XposedBridge.log(MediaPillModule.TAG + sb);
+        } catch (Throwable t) {
+            XposedBridge.log(MediaPillModule.TAG + "describe failed: " + t);
+        }
     }
 
     private void destroy() {
@@ -173,13 +225,23 @@ final class Pill {
         } catch (Throwable ignored) {
         }
         MediaPillModule.pillShown = false;
-        MediaPillModule.bumpCompose();
+        MediaPillModule.applyMode();
     }
 
     private MediaController pick() {
         try {
             if (msm == null) return null;
             List<MediaController> list = msm.getActiveSessions((ComponentName) null);
+            StringBuilder lg = new StringBuilder("sessions=" + list.size());
+            for (MediaController mc : list) {
+                PlaybackState ps = mc.getPlaybackState();
+                lg.append(' ').append(mc.getPackageName()).append(':')
+                        .append(ps == null ? "nostate" : String.valueOf(ps.getState()));
+            }
+            if (!lg.toString().equals(lastPickLog)) {
+                lastPickLog = lg.toString();
+                XposedBridge.log(MediaPillModule.TAG + lastPickLog);
+            }
             MediaController paused = null;
             for (MediaController c : list) {
                 PlaybackState s = c.getPlaybackState();
@@ -226,11 +288,19 @@ final class Pill {
                     ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play);
         }
         pill.setVisibility(show ? View.VISIBLE : View.GONE);
-        boolean prev = MediaPillModule.pillShown;
-        MediaPillModule.pillShown = show;
-        if (prev != show) MediaPillModule.bumpCompose();
+        if (!show) ready = false;
         applyExpandedLook();
         reposition();
+        publish();
+    }
+
+    /** pillShown = media active AND pill actually laid out and positioned. */
+    private void publish() {
+        boolean now = controller != null && ready && pill.getWidth() > 0;
+        if (now != MediaPillModule.pillShown) {
+            MediaPillModule.pillShown = now;
+            MediaPillModule.applyMode();
+        }
     }
 
     private void applyExpandedLook() {
@@ -270,6 +340,12 @@ final class Pill {
             float ty = (centerY - ph / 2f) - r[1] - pill.getTop();
             if (Math.abs(pill.getTranslationX() - tx) > 0.5f) pill.setTranslationX(tx);
             if (Math.abs(pill.getTranslationY() - ty) > 0.5f) pill.setTranslationY(ty);
+            ready = true;
+            if (!loggedReady) {
+                loggedReady = true;
+                describe("first successful reposition");
+            }
+            publish();
         } catch (Throwable t) {
             XposedBridge.log(MediaPillModule.TAG + "reposition failed: " + t);
         }
