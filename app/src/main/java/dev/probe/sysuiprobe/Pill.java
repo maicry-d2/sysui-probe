@@ -13,6 +13,7 @@ import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -24,7 +25,9 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import de.robv.android.xposed.XposedBridge;
 
@@ -92,6 +95,7 @@ final class Pill {
             XposedBridge.log(MediaPillModule.TAG + "screen event: " + intent.getAction()
                     + " (pillShown=" + MediaPillModule.pillShown + ")");
             if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+                startWakeWindow("SCREEN_ON");
                 MediaPillModule.applyMode();
                 return;
             }
@@ -343,11 +347,21 @@ final class Pill {
 
     private boolean frameHidden = false;
 
+    // wake window: right after the screen turns on, other media views may still be showing
+    private long wakeUntil = 0;
+    private final ArrayList<View> wakeHidden = new ArrayList<>();
+
     /**
      * Pill mode: keep the stock card invisible every frame, right before drawing, so it never
      * shows while the system is still moving it away (e.g. when the screen turns on).
      */
     private void enforceCard() {
+        boolean pillMode = MediaPillModule.pillShown && !MediaPillModule.expanded;
+        if (pillMode && SystemClock.uptimeMillis() < wakeUntil) {
+            hideMediaViews();
+        } else if (!wakeHidden.isEmpty()) {
+            restoreMediaViews();
+        }
         ViewGroup f = MediaPillModule.mediaFrame();
         if (f == null) return;
         boolean hide = MediaPillModule.pillShown && !MediaPillModule.expanded;
@@ -365,6 +379,7 @@ final class Pill {
         enforceCard();
         View cap = findCapsule();
         boolean vis = capsuleVisible(cap);
+        if (vis && !seenCapsule) startWakeWindow("first capsule after screen off");
         if (vis) seenCapsule = true;
         if (vis != lastCapsuleVisible) {
             lastCapsuleVisible = vis;
@@ -396,6 +411,86 @@ final class Pill {
     private int capApplied = Integer.MIN_VALUE;
     private boolean capBottomMode = true;
     private boolean loggedCapLp = false;
+
+    // ---- wake window helpers -----------------------------------------------------------
+
+    private void startWakeWindow(String why) {
+        long now = SystemClock.uptimeMillis();
+        if (now < wakeUntil - 2000) return; // already started a moment ago
+        wakeUntil = now + 2500;
+        XposedBridge.log(MediaPillModule.TAG + "wake window start: " + why);
+        for (int d : new int[]{0, 150, 400, 900, 1600}) {
+            final int delay = d;
+            main.postDelayed(() -> dumpMedia(why + " +" + delay + "ms"), d);
+        }
+    }
+
+    private static boolean isWakeCandidate(View v) {
+        String n = v.getClass().getName();
+        return n.endsWith("OplusMediaCarouselView") || n.endsWith("AodMediaLayout");
+    }
+
+    private void hideMediaViews() {
+        int[] visited = {0};
+        hideWalk(root.getRootView(), visited);
+    }
+
+    private void hideWalk(View v, int[] visited) {
+        if (v == null || ++visited[0] > 5000) return;
+        if (isWakeCandidate(v) && v.getAlpha() != 0f) {
+            if (!wakeHidden.contains(v)) wakeHidden.add(v);
+            v.setAlpha(0f);
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) hideWalk(g.getChildAt(i), visited);
+        }
+    }
+
+    private void restoreMediaViews() {
+        for (View v : wakeHidden) {
+            try {
+                v.setAlpha(1f);
+            } catch (Throwable ignored) {
+            }
+        }
+        wakeHidden.clear();
+    }
+
+    private void dumpMedia(String tag) {
+        try {
+            StringBuilder sb = new StringBuilder("media views ").append(tag)
+                    .append(" (pillShown=").append(MediaPillModule.pillShown).append(")\n");
+            ViewGroup f = MediaPillModule.mediaFrame();
+            sb.append(" frame=").append(f == null ? "null" : f.getClass().getSimpleName()
+                    + " vis=" + f.getVisibility() + " alpha=" + f.getAlpha() + " " + bounds(f)
+                    + " parent=" + (f.getParent() == null ? "null"
+                    : f.getParent().getClass().getSimpleName())).append('\n');
+            int[] st = {0, 0};
+            collectMedia(root.getRootView(), sb, st);
+            XposedBridge.log(MediaPillModule.TAG + sb);
+        } catch (Throwable t) {
+            XposedBridge.log(MediaPillModule.TAG + "dumpMedia failed: " + t);
+        }
+    }
+
+    private void collectMedia(View v, StringBuilder sb, int[] st) {
+        if (v == null || ++st[0] > 5000 || st[1] >= 25) return;
+        String cn = v.getClass().getName().toLowerCase(Locale.ROOT);
+        String id = idName(v).toLowerCase(Locale.ROOT);
+        if (cn.contains("media") || id.contains("media")) {
+            st[1]++;
+            sb.append("  ").append(v.getClass().getSimpleName()).append(" id=").append(idName(v))
+                    .append(" vis=").append(v.getVisibility()).append(" shown=").append(v.isShown())
+                    .append(" alpha=").append(v.getAlpha()).append(' ').append(bounds(v))
+                    .append(" parent=").append(v.getParent() == null ? "null"
+                            : v.getParent().getClass().getSimpleName()).append('\n');
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) collectMedia(g.getChildAt(i), sb, st);
+        }
+    }
 
     private void shiftCapsule() {
         View cap = findCapsule();
