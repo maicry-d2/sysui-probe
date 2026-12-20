@@ -427,16 +427,47 @@ final class Pill {
 
     private static boolean isWakeCandidate(View v) {
         String n = v.getClass().getName();
-        return n.endsWith("OplusMediaCarouselView") || n.endsWith("AodMediaLayout");
+        return n.endsWith("OplusMediaCarouselView") || n.endsWith("AodMediaLayout")
+                || n.endsWith("MediaContainerView");
+    }
+
+    private boolean loggedRootsFail = false;
+
+    /** Root views of ALL windows in this process (SystemUI has several). */
+    private List<View> allRoots(List<String> namesOut) {
+        ArrayList<View> out = new ArrayList<>();
+        try {
+            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+            Object inst = wmg.getMethod("getInstance").invoke(null);
+            String[] names = (String[]) wmg.getMethod("getViewRootNames").invoke(inst);
+            java.lang.reflect.Method gr = wmg.getMethod("getRootView", String.class);
+            for (String n : names) {
+                Object v = gr.invoke(inst, n);
+                if (v instanceof View) {
+                    out.add((View) v);
+                    if (namesOut != null) namesOut.add(n);
+                }
+            }
+        } catch (Throwable t) {
+            if (!loggedRootsFail) {
+                loggedRootsFail = true;
+                XposedBridge.log(MediaPillModule.TAG + "WindowManagerGlobal roots failed: " + t);
+            }
+        }
+        if (out.isEmpty()) {
+            out.add(root.getRootView());
+            if (namesOut != null) namesOut.add("(own window only)");
+        }
+        return out;
     }
 
     private void hideMediaViews() {
         int[] visited = {0};
-        hideWalk(root.getRootView(), visited);
+        for (View r : allRoots(null)) hideWalk(r, visited);
     }
 
     private void hideWalk(View v, int[] visited) {
-        if (v == null || ++visited[0] > 5000) return;
+        if (v == null || ++visited[0] > 20000) return;
         if (isWakeCandidate(v) && v.getAlpha() != 0f) {
             if (!wakeHidden.contains(v)) wakeHidden.add(v);
             v.setAlpha(0f);
@@ -464,27 +495,37 @@ final class Pill {
             ViewGroup f = MediaPillModule.mediaFrame();
             sb.append(" frame=").append(f == null ? "null" : f.getClass().getSimpleName()
                     + " vis=" + f.getVisibility() + " alpha=" + f.getAlpha() + " " + bounds(f)
-                    + " parent=" + (f.getParent() == null ? "null"
-                    : f.getParent().getClass().getSimpleName())).append('\n');
-            int[] st = {0, 0};
-            collectMedia(root.getRootView(), sb, st);
+                    + " shown=" + f.isShown()).append('\n');
+            ArrayList<String> names = new ArrayList<>();
+            List<View> roots = allRoots(names);
+            for (int i = 0; i < roots.size(); i++) {
+                View r = roots.get(i);
+                sb.append(" WINDOW ").append(names.get(i)).append(" root=")
+                        .append(r.getClass().getSimpleName()).append(" vis=")
+                        .append(r.getVisibility()).append(" alpha=").append(r.getAlpha())
+                        .append(' ').append(bounds(r)).append('\n');
+                int[] st = {0, 0};
+                collectMedia(r, sb, st);
+            }
             XposedBridge.log(MediaPillModule.TAG + sb);
         } catch (Throwable t) {
             XposedBridge.log(MediaPillModule.TAG + "dumpMedia failed: " + t);
         }
     }
 
+    /** Logs only top-level media containers (does not descend into a matched view). */
     private void collectMedia(View v, StringBuilder sb, int[] st) {
-        if (v == null || ++st[0] > 5000 || st[1] >= 25) return;
+        if (v == null || ++st[0] > 20000 || st[1] >= 12) return;
         String cn = v.getClass().getName().toLowerCase(Locale.ROOT);
         String id = idName(v).toLowerCase(Locale.ROOT);
-        if (cn.contains("media") || id.contains("media")) {
+        if (cn.contains("media") || id.contains("media") || cn.contains("aod")) {
             st[1]++;
-            sb.append("  ").append(v.getClass().getSimpleName()).append(" id=").append(idName(v))
+            sb.append("    ").append(v.getClass().getSimpleName()).append(" id=").append(idName(v))
                     .append(" vis=").append(v.getVisibility()).append(" shown=").append(v.isShown())
                     .append(" alpha=").append(v.getAlpha()).append(' ').append(bounds(v))
                     .append(" parent=").append(v.getParent() == null ? "null"
                             : v.getParent().getClass().getSimpleName()).append('\n');
+            return;
         }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;
