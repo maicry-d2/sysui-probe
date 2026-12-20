@@ -35,6 +35,12 @@ public class MediaPillModule implements IXposedHookLoadPackage {
     private static final int LOCATION_QQS = 1;
     private static final int LOCATION_LOCKSCREEN = 2;
 
+    /** True while the notification list is open (set by Pill). */
+    static volatile boolean listOpen = false;
+
+    private static String lastCalcLog = "";
+    private static Method mgrFrame;
+
     private static Object mgr;
     private static Method mgrSet;
     private static Method mgrUpdate;
@@ -132,11 +138,25 @@ public class MediaPillModule implements IXposedHookLoadPackage {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
+                        Object r = param.getResult();
+                        int stock = (r instanceof Integer) ? ((Integer) r).intValue() : -1;
+                        int out = stock;
                         if (pillShown && !expanded) {
-                            Object r = param.getResult();
-                            if (r instanceof Integer && ((Integer) r).intValue() == LOCATION_LOCKSCREEN) {
-                                param.setResult(Integer.valueOf(LOCATION_QQS));
-                            }
+                            // pill mode: card must not live on the lockscreen
+                            if (stock == LOCATION_LOCKSCREEN) out = LOCATION_QQS;
+                        } else if ((listOpen || expanded) && stock != -1
+                                && stock != LOCATION_LOCKSCREEN) {
+                            // list open / manually expanded: card belongs on the lockscreen
+                            String st = fieldStr(param.thisObject, "statusbarState");
+                            if ("1".equals(st) || "2".equals(st)) out = LOCATION_LOCKSCREEN;
+                        }
+                        if (out != stock) param.setResult(Integer.valueOf(out));
+                        String line = "calc stock=" + stock + " returned=" + out
+                                + " pillShown=" + pillShown + " expanded=" + expanded
+                                + " listOpen=" + listOpen;
+                        if (!line.equals(lastCalcLog)) {
+                            lastCalcLog = line;
+                            XposedBridge.log(TAG + line);
                         }
                     } catch (Throwable t) {
                         XposedBridge.log(TAG + "calculateLocation hook error: " + t);
@@ -158,6 +178,21 @@ public class MediaPillModule implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         XposedBridge.log(TAG + "hooked MediaHierarchyManager");
+    }
+
+    /** The view that holds the media card (re-parented by the system between locations). */
+    static ViewGroup mediaFrame() {
+        try {
+            Object m = mgr;
+            if (m == null) return null;
+            if (mgrFrame == null) {
+                mgrFrame = m.getClass().getDeclaredMethod("getMediaFrame");
+                mgrFrame.setAccessible(true);
+            }
+            return (ViewGroup) mgrFrame.invoke(m);
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /** Re-evaluate whether the stock card should show. Call from the main thread. */
@@ -231,6 +266,23 @@ public class MediaPillModule implements IXposedHookLoadPackage {
                 }
             }
         });
+        try {
+            for (Method m : c.getDeclaredMethods()) {
+                if (m.getName().equals("setNotificationCapsuleViewVisibility")) {
+                    m.setAccessible(true);
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            XposedBridge.log(TAG + "capsule visibility requested="
+                                    + param.args[0]);
+                        }
+                    });
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "capsule visibility hook failed: " + t);
+        }
         XposedBridge.log(TAG + "hooked OplusKeyguardBottomAreaController.bindKeyguardBottomAreaView");
     }
 

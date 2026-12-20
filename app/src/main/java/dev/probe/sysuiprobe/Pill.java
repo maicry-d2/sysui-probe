@@ -89,6 +89,8 @@ final class Pill {
     private final BroadcastReceiver screenOff = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            XposedBridge.log(MediaPillModule.TAG + "screen event: " + intent.getAction()
+                    + " (pillShown=" + MediaPillModule.pillShown + ")");
             if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
                 MediaPillModule.applyMode();
                 return;
@@ -96,6 +98,7 @@ final class Pill {
             seenCapsule = false;
             lastCapsuleVisible = false;
             autoExpanded = false;
+            MediaPillModule.listOpen = false;
             MediaPillModule.expanded = false;
             updateUi();
             MediaPillModule.applyMode();
@@ -112,7 +115,7 @@ final class Pill {
     };
 
     static void install(ViewGroup root, View start, View end) {
-        if (current != null) current.destroy();
+        if (current != null) current.destroy(true);
         current = new Pill(root);
     }
 
@@ -194,7 +197,7 @@ final class Pill {
         main.postDelayed(() -> describe("3s after install"), 3000);
     }
 
-    private void destroy() {
+    private void destroy(boolean replacing) {
         try {
             if (controller != null) controller.unregisterCallback(controllerCb);
             if (msm != null) msm.removeOnActiveSessionsChangedListener(sessionsCb);
@@ -212,8 +215,11 @@ final class Pill {
             root.removeView(pill);
         } catch (Throwable ignored) {
         }
-        MediaPillModule.pillShown = false;
-        MediaPillModule.applyMode();
+        XposedBridge.log(MediaPillModule.TAG + "pill destroyed (replacing=" + replacing + ")");
+        if (!replacing) {
+            MediaPillModule.pillShown = false;
+            MediaPillModule.applyMode();
+        }
     }
 
     // ---- media sessions ----------------------------------------------------------------
@@ -294,11 +300,20 @@ final class Pill {
         publish();
     }
 
-    /** pillShown = pill actually visible, laid out and positioned. */
+    /**
+     * pillShown = media active, notification list closed, and the pill has been laid out.
+     * Once true it stays true through layout hiccups (e.g. the bottom area being re-laid out
+     * on wake), so the stock card does not flash back.
+     */
     private void publish() {
-        boolean now = controller != null && !autoExpanded && ready
-                && pill.getVisibility() == View.VISIBLE && pill.getWidth() > 0;
+        boolean laidOut = ready && pill.getVisibility() == View.VISIBLE && pill.getWidth() > 0;
+        boolean now = controller != null && !autoExpanded
+                && (laidOut || MediaPillModule.pillShown);
         if (now != MediaPillModule.pillShown) {
+            XposedBridge.log(MediaPillModule.TAG + "pillShown -> " + now
+                    + " (ready=" + ready + " vis=" + pill.getVisibility()
+                    + " w=" + pill.getWidth() + " ctrl=" + (controller != null)
+                    + " auto=" + autoExpanded + ")");
             MediaPillModule.pillShown = now;
             MediaPillModule.applyMode();
         }
@@ -326,8 +341,28 @@ final class Pill {
         return cap != null && cap.getVisibility() == View.VISIBLE && cap.getHeight() > 0;
     }
 
+    private boolean frameHidden = false;
+
+    /**
+     * Pill mode: keep the stock card invisible every frame, right before drawing, so it never
+     * shows while the system is still moving it away (e.g. when the screen turns on).
+     */
+    private void enforceCard() {
+        ViewGroup f = MediaPillModule.mediaFrame();
+        if (f == null) return;
+        boolean hide = MediaPillModule.pillShown && !MediaPillModule.expanded;
+        if (hide) {
+            if (f.getAlpha() != 0f) f.setAlpha(0f);
+            frameHidden = true;
+        } else if (frameHidden) {
+            f.setAlpha(1f);
+            frameHidden = false;
+        }
+    }
+
     /** Runs every frame: detects the notification list opening/closing. */
     private void checkCapsule() {
+        enforceCard();
         View cap = findCapsule();
         boolean vis = capsuleVisible(cap);
         if (vis) seenCapsule = true;
@@ -339,6 +374,7 @@ final class Pill {
         boolean auto = seenCapsule && !vis;
         if (auto != autoExpanded) {
             autoExpanded = auto;
+            MediaPillModule.listOpen = auto;
             PlaybackState ps = controller == null ? null : controller.getPlaybackState();
             XposedBridge.log(MediaPillModule.TAG + "notification list "
                     + (auto ? "opened" : "closed") + " -> stock media card "
