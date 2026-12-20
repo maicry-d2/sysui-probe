@@ -31,6 +31,10 @@ public class MediaPillModule implements IXposedHookLoadPackage {
     /** True only while the pill is installed, positioned and there is an active media session. */
     static volatile boolean pillShown = false;
 
+    // MediaHierarchyManager location constants (QQS = 1, lockscreen = 2)
+    private static final int LOCATION_QQS = 1;
+    private static final int LOCATION_LOCKSCREEN = 2;
+
     private static Object mgr;
     private static Method mgrSet;
     private static Method mgrUpdate;
@@ -119,6 +123,30 @@ public class MediaPillModule implements IXposedHookLoadPackage {
                 }
             }
         });
+        // Whenever the system works out where the card should live (including right when the
+        // screen turns on), answer "not on the lockscreen" while the pill owns it.
+        try {
+            Method calc = c.getDeclaredMethod("calculateLocation");
+            calc.setAccessible(true);
+            XposedBridge.hookMethod(calc, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (pillShown && !expanded) {
+                            Object r = param.getResult();
+                            if (r instanceof Integer && ((Integer) r).intValue() == LOCATION_LOCKSCREEN) {
+                                param.setResult(Integer.valueOf(LOCATION_QQS));
+                            }
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + "calculateLocation hook error: " + t);
+                    }
+                }
+            });
+            XposedBridge.log(TAG + "hooked MediaHierarchyManager.calculateLocation");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "calculateLocation hook failed: " + t);
+        }
         try {
             Method get = c.getDeclaredMethod("getAllowMediaPlayerOnLockScreen");
             XposedBridge.hookMethod(get, new XC_MethodHook() {

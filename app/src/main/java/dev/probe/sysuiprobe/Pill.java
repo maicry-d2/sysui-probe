@@ -89,6 +89,10 @@ final class Pill {
     private final BroadcastReceiver screenOff = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+                MediaPillModule.applyMode();
+                return;
+            }
             seenCapsule = false;
             lastCapsuleVisible = false;
             autoExpanded = false;
@@ -178,8 +182,9 @@ final class Pill {
             XposedBridge.log(MediaPillModule.TAG + "session listener failed: " + t);
         }
         try {
-            ctx.registerReceiver(screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF),
-                    Context.RECEIVER_NOT_EXPORTED);
+            IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+            f.addAction(Intent.ACTION_SCREEN_ON);
+            ctx.registerReceiver(screenOff, f, Context.RECEIVER_NOT_EXPORTED);
         } catch (Throwable t) {
             XposedBridge.log(MediaPillModule.TAG + "screen-off receiver failed: " + t);
         }
